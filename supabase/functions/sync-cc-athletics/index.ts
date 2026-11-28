@@ -1,8 +1,8 @@
-
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { logActivity, logIntegrationHealth } from '../_shared/logActivity.ts'
 import { getServiceRoleKey } from '../_shared/supabaseAdmin.ts'
+import { buildTestRowsFromRecording, extractDemographics } from '../_shared/ccAthleticsTransform.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -84,7 +84,34 @@ serve(async (req) => {
       scopedTeamName = teamRow.name
     }
 
-    console.log('Starting CC Athletics data sync...', { scopedTeamId, scopedCcTeamId, manualRetry })
+    // CC Athletics bills by data volume: every /get_athletes call returns every
+    // athlete's full recording history unless tests_date_from narrows it (see
+    // CC Athletics' own usage email, 2026-11-28). This cron already only runs
+    // once/day, so the fix here is the date filter, not the frequency: on a
+    // normal (unscoped) run, only ask for recordings since the last successful
+    // unscoped run, with a 2-day overlap buffer in case a prior run partially
+    // failed. A manual retry (scopedTeamId set via cc-retry-sync) intentionally
+    // skips this and pulls full history for that one team, since it exists to
+    // recover from exactly the kind of gap a narrow window could hide.
+    let testsDateFrom: string | null = null
+    if (!scopedTeamId) {
+      const { data: lastRun } = await supabaseClient
+        .from('integration_health_logs')
+        .select('logged_at')
+        .eq('integration_name', 'cc_athletics')
+        .eq('status', 'success')
+        .is('team_id', null)
+        .order('logged_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+      if (lastRun?.logged_at) {
+        const bufferedDate = new Date(lastRun.logged_at)
+        bufferedDate.setDate(bufferedDate.getDate() - 2)
+        testsDateFrom = bufferedDate.toISOString().split('T')[0]
+      }
+    }
+
+    console.log('Starting CC Athletics data sync...', { scopedTeamId, scopedCcTeamId, manualRetry, testsDateFrom })
 
     // Fetch data from CC Athletics API
     const baseUrl = 'https://europe-west1-forcemate-desktop.cloudfunctions.net'
@@ -111,13 +138,15 @@ serve(async (req) => {
     console.log('Fetching teams...')
     const teamsResponse = await fetch(`${baseUrl}/get_teams`, { headers })
     const teamsData = await handleApiResponse(teamsResponse, 'get_teams')
-    
-    // Fetch athletes for each test type
-    console.log('Fetching athletes...')
+
+    // Fetch athletes for each test type, scoped to tests_date_from when this is
+    // the normal unscoped daily run (see above).
+    console.log('Fetching athletes...', { testsDateFrom })
+    const dateParam = testsDateFrom ? `&tests_date_from=${testsDateFrom}` : ''
     const [jumpResponse, isometricResponse, pogoResponse] = await Promise.all([
-      fetch(`${baseUrl}/get_athletes?analysis_type=Jump`, { headers }),
-      fetch(`${baseUrl}/get_athletes?analysis_type=Isometric`, { headers }),
-      fetch(`${baseUrl}/get_athletes?analysis_type=Pogo`, { headers }),
+      fetch(`${baseUrl}/get_athletes?analysis_type=Jump${dateParam}`, { headers }),
+      fetch(`${baseUrl}/get_athletes?analysis_type=Isometric${dateParam}`, { headers }),
+      fetch(`${baseUrl}/get_athletes?analysis_type=Pogo${dateParam}`, { headers }),
     ])
 
     const [jumpData, isometricData, pogoData] = await Promise.all([
@@ -146,7 +175,6 @@ serve(async (req) => {
       if (v === null || v === undefined || v === '') return null
       let d: Date | null = null
       if (typeof v === 'number') {
-        // Treat >1e12 as ms, otherwise seconds.
         d = new Date(v > 1e12 ? v : v * 1000)
       } else if (typeof v === 'string') {
         const n = Number(v)
@@ -216,188 +244,47 @@ serve(async (req) => {
     })
 
     // Process and store athletes and test data — dedupe by cc_athlete_id (NOT by object ref).
+    // Row-building for each recording now lives in the shared ccAthleticsTransform
+    // module so the nightly sweep and cc-webhook can never drift apart.
     const allAthletes = new Map<string, any>()
     const allTestData: any[] = []
 
-    // Helper function to extract demographics
-    const extractDemographics = (athlete) => {
-      const info = athlete.player_info || {}
-      let age = null
-      
-      if (info.birth_date) {
-        const birthDate = typeof info.birth_date === 'number' 
-          ? new Date(info.birth_date) 
-          : new Date(info.birth_date)
-        
-        if (!isNaN(birthDate.getTime())) {
-          const today = new Date()
-          age = today.getFullYear() - birthDate.getFullYear()
-          const monthDiff = today.getMonth() - birthDate.getMonth()
-          if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birthDate.getDate())) {
-            age--
-          }
-        }
-      }
+    const processAthleteList = (athletes: any[]) => {
+      for (const athlete of athletes) {
+        const demographics = extractDemographics(athlete)
+        const internalTeamId = ccToInternalTeamId.get(athlete.team_id) ?? null
+        const teamName = teamMap.get(athlete.team_id) || 'Unknown Team'
 
-      return {
-        gender: info.gender,
-        age,
-        height_cm: info.height_cm,
-        weight_kg: info.weight_kg,
+        allAthletes.set(athlete.id, {
+          cc_athlete_id: athlete.id,
+          name: athlete.name,
+          cc_team_id: athlete.team_id,
+          team_id: internalTeamId,
+          ...demographics,
+        })
+
+        Object.values(athlete.recordings || {}).forEach((recording: any) => {
+          const rows = buildTestRowsFromRecording(
+            {
+              ccAthleteId: athlete.id,
+              athleteName: athlete.name,
+              teamName,
+              teamId: internalTeamId,
+              weightKg: demographics.weight_kg,
+            },
+            recording,
+          )
+          allTestData.push(...rows)
+        })
       }
     }
 
-    // Process jump data
     console.log('Processing jump data...')
-    for (const athlete of jumpData.athletes) {
-      const demographics = extractDemographics(athlete)
-      
-      allAthletes.set(athlete.id, {
-        cc_athlete_id: athlete.id,
-        name: athlete.name,
-        cc_team_id: athlete.team_id,
-        team_id: ccToInternalTeamId.get(athlete.team_id) ?? null,
-        ...demographics,
-      })
-
-      Object.values(athlete.recordings || {}).forEach(recording => {
-        const jumps = recording.jump_analysis || []
-        
-        jumps.forEach((jump, index) => {
-          const rawJumpType = (jump.plot_annotations?.jump_type || '').toUpperCase()
-          const testName = rawJumpType === 'CMJ' ? 'Countermovement Jump'
-                          : rawJumpType === 'SJ' ? 'Squat Jump'
-                          : rawJumpType === 'DJ' ? 'Drop Jump'
-                          : 'Jump Test'
-
-          allTestData.push({
-            cc_athlete_id: athlete.id,
-            athlete_name: athlete.name,
-            team_name: teamMap.get(athlete.team_id) || 'Unknown Team',
-            test_date: new Date(jump.date).toISOString().split('T')[0],
-            test_name: testName,
-            repetition_number: index + 1,
-            metrics: jump.metric_table,
-            test_type: 'jump',
-          })
-        })
-      })
-    }
-
-    // Process isometric data
+    processAthleteList(jumpData.athletes)
     console.log('Processing isometric data...')
-    for (const athlete of isometricData.athletes) {
-      const demographics = extractDemographics(athlete)
-      
-      allAthletes.set(athlete.id, {
-        cc_athlete_id: athlete.id,
-        name: athlete.name,
-        cc_team_id: athlete.team_id,
-        team_id: ccToInternalTeamId.get(athlete.team_id) ?? null,
-        ...demographics,
-      })
-
-      Object.values(athlete.recordings || {}).forEach(recording => {
-        const analysis = recording.isometric_analysis
-        if (!analysis?.trials) return
-
-        analysis.trials.forEach((trial, index) => {
-          allTestData.push({
-            cc_athlete_id: athlete.id,
-            athlete_name: athlete.name,
-            team_name: teamMap.get(athlete.team_id) || 'Unknown Team',
-            test_date: new Date(recording.date).toISOString().split('T')[0],
-            test_name: recording.exercise_name || 'Isometric Test',
-            repetition_number: index + 1,
-            metrics: trial.total_metrics,
-            test_type: 'isometric',
-          })
-        })
-      })
-    }
-
-    // Process pogo data
+    processAthleteList(isometricData.athletes)
     console.log('Processing pogo data...')
-    for (const athlete of pogoData.athletes) {
-      const demographics = extractDemographics(athlete)
-      
-      allAthletes.set(athlete.id, {
-        cc_athlete_id: athlete.id,
-        name: athlete.name,
-        cc_team_id: athlete.team_id,
-        team_id: ccToInternalTeamId.get(athlete.team_id) ?? null,
-        ...demographics,
-      })
-
-      Object.values(athlete.recordings || {}).forEach(recording => {
-        const analysis = recording.pogo_jump_analysis
-        if (!analysis) return
-
-        const pogoLegStance = (
-          recording.leg_stance ||
-          analysis.leg_stance ||
-          analysis.avg_metrics?.leg_stance ||
-          ''
-        ).toLowerCase()
-        const isPogoSingleLeg = pogoLegStance === 'left_leg' || pogoLegStance === 'right_leg'
-
-        // Add average metrics row
-        if (analysis.avg_metrics) {
-          allTestData.push({
-            cc_athlete_id: athlete.id,
-            athlete_name: athlete.name,
-            team_name: teamMap.get(athlete.team_id) || 'Unknown Team',
-            test_date: new Date(recording.date).toISOString().split('T')[0],
-            test_name: 'Pogo Jump',
-            repetition_number: 0,
-            metrics: analysis.avg_metrics,
-            test_type: 'pogo',
-          })
-
-          if (isPogoSingleLeg) {
-            const sidePrefix = pogoLegStance === 'left_leg' ? 'Left Side' : 'Right Side'
-            allTestData.push({
-              cc_athlete_id: athlete.id,
-              athlete_name: athlete.name,
-              team_name: teamMap.get(athlete.team_id) || 'Unknown Team',
-              test_date: new Date(recording.date).toISOString().split('T')[0],
-              test_name: `${sidePrefix} Pogo Jump`,
-              repetition_number: 0,
-              metrics: analysis.avg_metrics,
-              test_type: 'pogo',
-            })
-          }
-        }
-
-        // Add individual jump data
-        (analysis.jumps || []).forEach((jump, index) => {
-          allTestData.push({
-            cc_athlete_id: athlete.id,
-            athlete_name: athlete.name,
-            team_name: teamMap.get(athlete.team_id) || 'Unknown Team',
-            test_date: new Date(recording.date).toISOString().split('T')[0],
-            test_name: 'Pogo Jump',
-            repetition_number: index + 1,
-            metrics: jump,
-            test_type: 'pogo',
-          })
-
-          if (isPogoSingleLeg) {
-            const sidePrefix = pogoLegStance === 'left_leg' ? 'Left Side' : 'Right Side'
-            allTestData.push({
-              cc_athlete_id: athlete.id,
-              athlete_name: athlete.name,
-              team_name: teamMap.get(athlete.team_id) || 'Unknown Team',
-              test_date: new Date(recording.date).toISOString().split('T')[0],
-              test_name: `${sidePrefix} Pogo Jump`,
-              repetition_number: index + 1,
-              metrics: jump,
-              test_type: 'pogo',
-            })
-          }
-        })
-      })
-    }
+    processAthleteList(pogoData.athletes)
 
     // Store athletes — iterate the deduped Map values, log per-team failures.
     console.log(`Storing ${allAthletes.size} athletes across ${ccToInternalTeamId.size} teams...`)
@@ -500,12 +387,13 @@ serve(async (req) => {
         manual_retry: manualRetry,
         target_team_id: scopedTeamId,
         scoped: !!scopedTeamId,
+        tests_date_from: testsDateFrom,
       },
     })
     await logIntegrationHealth('cc_athletics', 'success', {
       teamId: scopedTeamId,
       latencyMs: Date.now() - startedAt,
-      payload: { records: allTestData.length, athletes: allAthletes.size, teams: teamsData.teams.length, manual_retry: manualRetry, scoped: !!scopedTeamId },
+      payload: { records: allTestData.length, athletes: allAthletes.size, teams: teamsData.teams.length, manual_retry: manualRetry, scoped: !!scopedTeamId, tests_date_from: testsDateFrom },
     })
 
     // Fire-and-forget: compute athlete notifications (PBs, rankings, retest)
@@ -530,6 +418,7 @@ serve(async (req) => {
         scoped: !!scopedTeamId,
         target_team_id: scopedTeamId,
         manual_retry: manualRetry,
+        tests_date_from: testsDateFrom,
         record_count: allTestData.length,
         stats: {
           teams: teamsData.teams.length,
@@ -547,7 +436,6 @@ serve(async (req) => {
   } catch (error) {
     console.error('Error in CC Athletics sync:', error)
 
-    // Provide more specific error messages
     let errorMessage = error.message
     let upstreamStatus: number | undefined
     if (error.message.includes('CC Athletics API')) {
