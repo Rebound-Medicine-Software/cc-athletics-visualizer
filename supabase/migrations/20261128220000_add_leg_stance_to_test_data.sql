@@ -1,0 +1,14 @@
+-- Add leg_stance column to test_data.
+--
+-- Required by supabase/functions/_shared/ccAthleticsTransform.ts (introduced
+-- in PR #100, "Switch CC Athletics ingestion to webhooks + fix live-dashboard
+-- polling") to record per-row limb (left_leg / right_leg / dual_leg) for the
+-- split left/right jump, isometric and pogo rows it builds.
+--
+-- This migration was never generated when that PR shipped, so the live
+-- schema was missing the column. Every isometric backfill upsert failed
+-- outright with "Could not find the 'leg_stance' column of 'test_data' in
+-- the schema cache" until the column was added manually via the SQL editor
+-- on 2026-11-28. This file brings the migration history back in sync with
+-- that manual change so a fresh environment matches production.
+alter table public.test_data add column if not exists leg_stance text;
