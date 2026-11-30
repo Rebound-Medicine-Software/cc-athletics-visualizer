@@ -5,6 +5,7 @@ import { TestData } from '@/types/forcePlateTypes';
 import { useEffectiveTeamId } from '@/lib/impersonation/useEffectiveTeamId';
 import { useAuth } from '@/contexts/AuthContext';
 import { useWorkspaceTeams } from '@/hooks/useWorkspaceTeams';
+import { subscribeToPostgresChanges } from '@/lib/realtimeSubscription';
 
 /**
  * Test data for the live dashboard, read directly from `test_data` +
@@ -88,22 +89,12 @@ export const useSupabaseData = () => {
   // Stay live via Realtime instead of polling: any insert/update/delete on
   // test_data (nightly sync or cc-webhook landing a new test) invalidates
   // this query so the dashboard picks it up within moments, not 10 seconds.
-  useEffect(() => {
-    const channel = supabase
-      .channel('test_data-live')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'test_data' },
-        () => {
-          queryClient.invalidateQueries({ queryKey: ['cc-athletics-live-data'] });
-        },
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [queryClient]);
+  useEffect(() => subscribeToPostgresChanges(
+    { channelName: 'test_data-live', event: '*', table: 'test_data' },
+    () => {
+      queryClient.invalidateQueries({ queryKey: ['cc-athletics-live-data'] });
+    },
+  ), [queryClient]);
 
   return query;
 };

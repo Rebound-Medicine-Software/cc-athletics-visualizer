@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { supabase } from '@/integrations/supabase/client';
+import { subscribeToPostgresChanges } from '@/lib/realtimeSubscription';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 
@@ -26,41 +26,42 @@ export const useRealtimeClientNotifications = () => {
 
   useEffect(() => {
     if (!user?.id) return;
-    const channel = supabase
-      .channel(`client-notifications-${user.id}`, { config: { private: true } })
-      .on(
-        'postgres_changes' as any,
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'platform_in_app_notifications',
-          filter: `recipient_user_id=eq.${user.id}`,
-        },
-        (payload: any) => {
-          const row = payload.new ?? {};
-          const meta = row.metadata ?? {};
-          const type = meta.notification_type ?? 'default';
-          const priority = meta.priority ?? (HIGH_PRIORITY_TYPES.has(type) ? 'high' : 'normal');
+    return subscribeToPostgresChanges(
+      {
+        channelName: `client-notifications-${user.id}`,
+        private: true,
+        event: 'INSERT',
+        table: 'platform_in_app_notifications',
+        filter: `recipient_user_id=eq.${user.id}`,
+      },
+      (payload) => {
+        const row = (payload as {
+          new?: {
+            metadata?: { notification_type?: string; priority?: string };
+            priority?: string;
+            severity?: string;
+            title?: string;
+            message?: string;
+          };
+        }).new ?? {};
+        const meta = row.metadata ?? {};
+        const type = meta.notification_type ?? 'default';
+        const priority = meta.priority ?? (HIGH_PRIORITY_TYPES.has(type) ? 'high' : 'normal');
 
-          // Refresh inbox + feed + unread badge
-          qc.invalidateQueries({ queryKey: ['client-notifications-feed'] });
-          qc.invalidateQueries({ queryKey: ['client-unread-notifications'] });
+        // Refresh inbox + feed + unread badge
+        qc.invalidateQueries({ queryKey: ['client-notifications-feed'] });
+        qc.invalidateQueries({ queryKey: ['client-unread-notifications'] });
 
-          if (priority === 'high' || HIGH_PRIORITY_TYPES.has(type)) {
-            const fn = row.severity === 'success' ? toast.success
-              : row.severity === 'warning' || row.severity === 'critical' ? toast.error
-              : toast.message;
-            fn(row.title ?? 'New update', {
-              description: row.message ?? undefined,
-              duration: 6000,
-            });
-          }
-        },
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
+        if (priority === 'high' || HIGH_PRIORITY_TYPES.has(type)) {
+          const fn = row.severity === 'success' ? toast.success
+            : row.severity === 'warning' || row.severity === 'critical' ? toast.error
+            : toast.message;
+          fn(row.title ?? 'New update', {
+            description: row.message ?? undefined,
+            duration: 6000,
+          });
+        }
+      },
+    );
   }, [user?.id, qc]);
 };

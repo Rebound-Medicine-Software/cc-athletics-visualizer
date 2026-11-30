@@ -5,6 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { supabase } from '@/integrations/supabase/client';
+import { subscribeToPostgresChanges } from '@/lib/realtimeSubscription';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 
@@ -67,19 +68,19 @@ export const InAppInbox: React.FC = () => {
   // Realtime: refresh when a new notification arrives for this user
   useEffect(() => {
     if (!user) return;
-    const channel = supabase
-      .channel(`in-app-notifications-${user.id}`, { config: { private: true } })
-      .on('postgres_changes', {
+    return subscribeToPostgresChanges(
+      {
+        channelName: `in-app-notifications-${user.id}`,
+        private: true,
         event: '*',
-        schema: 'public',
         table: 'platform_in_app_notifications',
         filter: `recipient_user_id=eq.${user.id}`,
-      }, () => {
+      },
+      () => {
         refreshUnread();
         if (open) load();
-      })
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
+      },
+    );
   }, [user, open, load, refreshUnread]);
 
   const markRead = async (id: string) => {

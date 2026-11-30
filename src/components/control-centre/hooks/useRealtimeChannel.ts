@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { supabase } from '@/integrations/supabase/client';
+import { subscribeToPostgresChanges } from '@/lib/realtimeSubscription';
 import { useAuth } from '@/contexts/AuthContext';
 
 type Event = 'INSERT' | 'UPDATE' | 'DELETE' | '*';
@@ -34,18 +34,10 @@ export const useRealtimeChannel = ({
     if (!enabled) return;
     if (profile?.role !== 'super_admin') return;
 
-    const channel = supabase
-      .channel(channelName, { config: { private: true } })
-      .on(
-        'postgres_changes' as any,
-        { event, schema, table },
-        (payload: any) => cbRef.current(payload),
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
+    return subscribeToPostgresChanges(
+      { channelName, private: true, event, schema, table },
+      (payload) => cbRef.current(payload),
+    );
   }, [channelName, table, event, schema, enabled, profile?.role]);
 };
 
