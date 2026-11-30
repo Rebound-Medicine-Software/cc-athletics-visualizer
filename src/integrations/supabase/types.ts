@@ -1912,6 +1912,7 @@ export type Database = {
           file_hash: string | null
           id: string
           import_batch_id: string | null
+          leg_stance: string | null
           metrics: Json
           original_file_name: string | null
           repetition_number: number
@@ -1936,6 +1937,7 @@ export type Database = {
           file_hash?: string | null
           id?: string
           import_batch_id?: string | null
+          leg_stance?: string | null
           metrics: Json
           original_file_name?: string | null
           repetition_number: number
@@ -1960,6 +1962,7 @@ export type Database = {
           file_hash?: string | null
           id?: string
           import_batch_id?: string | null
+          leg_stance?: string | null
           metrics?: Json
           original_file_name?: string | null
           repetition_number?: number
