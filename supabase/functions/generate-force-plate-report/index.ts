@@ -201,7 +201,18 @@ interface LimbSymmetryResult {
 // value. Priority: real force > jump height (kinematic fallback for jump
 // tests with no raw per-limb force) > limb contribution % > isometric peak
 // force (signed symmetry index).
-function calculateLimbSymmetry(testName: string, metrics: TestMetrics): LimbSymmetryResult | null {
+// allRecords (optional): the FULL, un-deduped set of records for this test
+// across the whole session/history, captured before the per-date "best
+// record" reduction collapses each date down to a single row. Needed for
+// alternating single-leg tests stored under one plain test name (e.g. CC
+// Athletics' own "Single Leg Drop Jump", which never gets split into
+// Left/Right Side pairs the way VALD-sourced or isometric trial data does)
+// where each individual rep only has real force on ONE side - reading a
+// single "latest" record directly produces a real value on one side and
+// ~0 on the other every time. When provided, the isometric/default branch
+// and the Pogo contribution branch use it to find the true per-limb signal
+// across every record instead of trusting one rep.
+function calculateLimbSymmetry(testName: string, metrics: TestMetrics, allRecords?: TestRecord[]): LimbSymmetryResult | null {
   let leftValue = 0;
   let rightValue = 0;
   let metricLabel: string | undefined;
@@ -229,8 +240,25 @@ function calculateLimbSymmetry(testName: string, metrics: TestMetrics): LimbSymm
     metricLabel = 'Jump Height';
   } else if (typeof metrics.fp1_contribution === 'number' || typeof metrics.avg_fp1_contribution === 'number') {
     // Pogo Jump family (Pogo Jump, Single Leg Hop Test, Hop Test) - Dual_Leg contribution %
-    leftValue = metrics.fp1_contribution ?? metrics.avg_fp1_contribution ?? 0;
-    rightValue = metrics.fp2_contribution ?? metrics.avg_fp2_contribution ?? 0;
+    if (metrics.avg_fp1_contribution === undefined && metrics.avg_fp2_contribution === undefined && allRecords && allRecords.length > 1) {
+      // No true session-average row for this session (CC Athletics didn't
+      // send a repetition_number = 0 row) - a single rep's fp1/fp2_contribution
+      // is near-binary (weight shifts foot to foot within one short ground
+      // contact) and meaningless on its own. Average the raw per-rep
+      // fractions across the whole session instead.
+      const fp1Vals = allRecords.map(r => r.metrics?.fp1_contribution).filter((v): v is number => typeof v === 'number')
+      const fp2Vals = allRecords.map(r => r.metrics?.fp2_contribution).filter((v): v is number => typeof v === 'number')
+      if (fp1Vals.length > 0 && fp2Vals.length > 0) {
+        leftValue = fp1Vals.reduce((a, b) => a + b, 0) / fp1Vals.length
+        rightValue = fp2Vals.reduce((a, b) => a + b, 0) / fp2Vals.length
+      } else {
+        leftValue = metrics.fp1_contribution ?? 0
+        rightValue = metrics.fp2_contribution ?? 0
+      }
+    } else {
+      leftValue = metrics.fp1_contribution ?? metrics.avg_fp1_contribution ?? 0;
+      rightValue = metrics.fp2_contribution ?? metrics.avg_fp2_contribution ?? 0;
+    }
     metricLabel = 'Limb Contribution';
     if (leftValue > 0 && leftValue <= 1 && rightValue > 0 && rightValue <= 1) {
       // CC Athletics sometimes reports Limb Contribution as a 0-1 fraction
@@ -241,9 +269,19 @@ function calculateLimbSymmetry(testName: string, metrics: TestMetrics): LimbSymm
       rightValue *= 100;
     }
   } else {
-    // Isometric tests - use force_peak_left/right from preprocessed metrics
-    leftValue = metrics.force_peak_left || 0;
-    rightValue = metrics.force_peak_right || 0;
+    // Isometric / single-leg tests - use force_peak_left/right. When we have
+    // the full un-deduped session, find the best left-side and best
+    // right-side performance independently rather than reading whichever
+    // single record happened to survive the per-date "best" pick.
+    if (allRecords && allRecords.length > 1) {
+      const leftVals = allRecords.map(r => r.metrics?.force_peak_left).filter((v): v is number => typeof v === 'number')
+      const rightVals = allRecords.map(r => r.metrics?.force_peak_right).filter((v): v is number => typeof v === 'number')
+      leftValue = leftVals.length > 0 ? Math.max(...leftVals) : (metrics.force_peak_left || 0)
+      rightValue = rightVals.length > 0 ? Math.max(...rightVals) : (metrics.force_peak_right || 0)
+    } else {
+      leftValue = metrics.force_peak_left || 0;
+      rightValue = metrics.force_peak_right || 0;
+    }
 
     // Signed formula: (left - right) / max(left, right) × 100
     // Positive = Left dominant, Negative = Right dominant
@@ -1019,6 +1057,18 @@ serve(async (req) => {
       groupedTests.get(testName)!.records.push(record)
     }
 
+    // Preserve the full, un-deduped set of records per test BEFORE the
+    // per-date "best record" reduction below collapses each date down to a
+    // single row. Needed so limb-symmetry calculations for alternating
+    // single-leg tests stored under one plain name (e.g. Single Leg Drop
+    // Jump) can find the true best left-side and right-side performance
+    // across the whole session, instead of only whichever single record
+    // survives the per-date pick.
+    const allRecordsByTest: Map<string, TestRecord[]> = new Map()
+    for (const [testName, group] of groupedTests) {
+      allRecordsByTest.set(testName, [...group.records])
+    }
+
     // Process each test group - Select BEST result per date
     for (const [testName, group] of groupedTests) {
       const cardConfigs = getCardConfigs(testName)
@@ -1135,8 +1185,8 @@ serve(async (req) => {
         const cardConfigs = getCardConfigs(testName)
         const primaryConfig = cardConfigs[0]
         const primaryValue = getMetricValue(group.latestMetrics, primaryConfig)
-        const limbData = calculateLimbSymmetry(testName, group.latestMetrics)
-        
+        const limbData = calculateLimbSymmetry(testName, group.latestMetrics, allRecordsByTest.get(testName))
+
         const insightResponse = await fetch(
           `${Deno.env.get('SUPABASE_URL')}/functions/v1/generate-ai-coach-insight`,
           {
@@ -1166,6 +1216,23 @@ serve(async (req) => {
         if (insightResponse.ok) {
           const { insight } = await insightResponse.json()
           aiInsights.set(testName, insight)
+        } else {
+          // generate-ai-coach-insight still returns a graceful fallback
+          // insight in its JSON body even when it errors (rate limit, no AI
+          // credits, gateway failure) - use that instead of leaving this
+          // test's Report Insights box blank. Only fall through to the
+          // generic default below if the body itself can't be read.
+          console.error(`Insight request for ${testName} returned HTTP ${insightResponse.status}`)
+          let fallbackInsight = null
+          try {
+            const errBody = await insightResponse.json()
+            fallbackInsight = errBody?.insight ?? null
+          } catch (_) { /* body wasn't JSON - fall through to default below */ }
+          aiInsights.set(testName, fallbackInsight ?? {
+            explanation: "Insight unavailable. Continue with your current training protocol.",
+            recommendations: ["Maintain consistent training", "Focus on proper form"],
+            keyCues: ["Quality over quantity"]
+          })
         }
       } catch (e) {
         console.error(`Failed to get insight for ${testName}:`, e)
@@ -2202,7 +2269,7 @@ serve(async (req) => {
       yPos += 72
 
       // ===== LIMB SYMMETRY (Capacity / Expression) =====
-      const capacitySymmetry = calculateLimbSymmetry(testName, group.latestMetrics)
+      const capacitySymmetry = calculateLimbSymmetry(testName, group.latestMetrics, allRecordsByTest.get(testName))
       const expressionSymmetry = calculateExpressionSymmetry(group.latestMetrics)
       yPos += drawLimbSymmetrySection(capacitySymmetry, expressionSymmetry, marginLeft, yPos, contentWidth)
 
@@ -2560,7 +2627,7 @@ serve(async (req) => {
           result = calculateLimbSymmetry(testName, synthMetrics)
         } else {
           displayName = testName
-          result = calculateLimbSymmetry(testName, group.latestMetrics)
+          result = calculateLimbSymmetry(testName, group.latestMetrics, allRecordsByTest.get(testName))
         }
 
         symmetryScores.push({
