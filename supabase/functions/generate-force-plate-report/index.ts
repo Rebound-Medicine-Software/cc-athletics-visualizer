@@ -1829,7 +1829,7 @@ serve(async (req) => {
         const baseExercise = testName.replace(/^(Left Side|Right Side)\s+/, '')
         const pairedTestName = testName.startsWith('Left Side') ? `Right Side ${baseExercise}` : `Left Side ${baseExercise}`
         const pairedGroup = groupedTests.get(pairedTestName)
-        const allRecords = [...group.records, ...(pairedGroup?.records || [])]
+        const allRecords = [...(allRecordsByTest.get(testName) || group.records), ...(allRecordsByTest.get(pairedTestName) || pairedGroup?.records || [])]
         const leftRecords = allRecords.filter((r: any) => r.leg_stance === 'left_leg')
         const rightRecords = allRecords.filter((r: any) => r.leg_stance === 'right_leg')
         const slCardConfigs = getCardConfigs(testName)
@@ -1846,8 +1846,8 @@ serve(async (req) => {
           const best: Record<string, TestRecord> = {}
           for (const [date, recs] of Object.entries(byDate)) {
             best[date] = recs.reduce((a, b) => {
-              const va = getMetricValue(a.metrics, slPrimaryConfig) ?? -Infinity
-              const vb = getMetricValue(b.metrics, slPrimaryConfig) ?? -Infinity
+              const va = getMetricValue(a.metrics, slPrimaryConfig) ?? a.metrics?.force_peak ?? -Infinity
+              const vb = getMetricValue(b.metrics, slPrimaryConfig) ?? b.metrics?.force_peak ?? -Infinity
               return vb > va ? b : a
             })
           }
