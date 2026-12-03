@@ -50,6 +50,12 @@ return [
 { icon: "⏱️", title: "Contact Time", metricKey: "avg_contact_time", fallbackKeys: ["contact_time"], unit: "ms" },
 ];
 case "Single Leg Drop Jump":
+return [
+{ icon: "⚡", title: "Peak Landing Force", metricKey: "force_peak", unit: "N" },
+{ icon: "⚡", title: "Peak Landing Force (L)", metricKey: "force_peak_left", unit: "N" },
+{ icon: "⚡", title: "Peak Landing Force (R)", metricKey: "force_peak_right", unit: "N" },
+{ icon: "⏱️", title: "Time to Peak Force", metricKey: "dt_onset_to_peak_force", unit: "ms" },
+];
 case "Left Side Drop Jump":
 case "Right Side Drop Jump":
 return [
