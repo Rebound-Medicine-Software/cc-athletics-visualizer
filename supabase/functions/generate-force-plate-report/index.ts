@@ -171,8 +171,8 @@ function getCardConfigs(testName: string): CardConfig[] {
       return [
         { icon: "⚡", title: "Peak Force", metricKey: "force_peak", unit: "N" },
         { icon: "📈", title: "RFD Max", metricKey: "rfd_max", fallbackKeys: ["force_at_max_rfd"], unit: "N/s" },
-        { icon: "⚡", title: "Impulse @ 50ms", metricKey: "force_50ms", fallbackKeys: ["impulse_50ms"], unit: "N" },
-        { icon: "⚡", title: "Impulse @ 250ms", metricKey: "force_250ms", fallbackKeys: ["impulse_250ms"], unit: "N" },
+        { icon: "⚡", title: "Early Force Capacity (50ms)", metricKey: "force_50ms", fallbackKeys: ["impulse_50ms"], unit: "N" },
+        { icon: "⚡", title: "Moderate/Late Force (250ms)", metricKey: "force_250ms", fallbackKeys: ["impulse_250ms"], unit: "N" },
       ];
   }
 }
