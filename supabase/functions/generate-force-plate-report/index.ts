@@ -537,6 +537,36 @@ async function fetchCcRawTrace(path: string, apiKey: string): Promise<ParsedTrac
   }
 }
 
+// VALD raw force trace -- mirrors fetchCcRawTrace() above but calls the
+// vald-bridge 'recording' action instead of a CC Athletics CSV download URL.
+// VALD returns pre-parsed JSON samples (time/forceLeft/forceRight/forceTotal)
+// rather than CSV text, so this maps straight into the same ParsedTrace shape
+// used by the chart-drawing code below -- no separate parser needed.
+async function fetchValdRawTrace(testId: string, authHeader: string): Promise<ParsedTrace | null> {
+  try {
+    const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? ''
+    if (!supabaseUrl || !testId || !authHeader) return null
+    const res = await fetch(
+      `${supabaseUrl}/functions/v1/vald-bridge?action=recording&testId=${encodeURIComponent(testId)}`,
+      { headers: { Authorization: authHeader, apikey: getServiceRoleKey() } }
+    )
+    if (!res.ok) return null
+    const data = await res.json()
+    if (!data?.hasTrace || !Array.isArray(data.samples) || !data.samples.length) return null
+    const samples: TraceSample[] = data.samples.map((s: any) => ({
+      t: typeof s.time === 'number' ? s.time : 0,
+      left: typeof s.forceLeft === 'number' ? s.forceLeft : null,
+      right: typeof s.forceRight === 'number' ? s.forceRight : null,
+      total: typeof s.forceTotal === 'number' ? s.forceTotal : null,
+    }))
+    const hasLeftRight = samples.some((s) => s.left != null && s.right != null)
+    return { samples, hasLeftRight }
+  } catch (e) {
+    console.error('fetchValdRawTrace failed:', e)
+    return null
+  }
+}
+
 // Simple centered moving-average smoothing (mockup asked for "smoothed out" traces).
 function smoothValues(values: number[], windowSize = 7): number[] {
   if (values.length <= 2) return values
@@ -773,6 +803,14 @@ serve(async (req) => {
       if (rawTraceCache.has(path)) return rawTraceCache.get(path)!
       const result = await fetchCcRawTrace(path, ccApiKey)
       rawTraceCache.set(path, result)
+      return result
+    }
+    const valdTraceCache: Map<string, ParsedTrace | null> = new Map()
+    const getValdRawTrace = async (testId: string): Promise<ParsedTrace | null> => {
+      if (!authHeader) return null
+      if (valdTraceCache.has(testId)) return valdTraceCache.get(testId)!
+      const result = await fetchValdRawTrace(testId, authHeader)
+      valdTraceCache.set(testId, result)
       return result
     }
 
@@ -1475,7 +1513,8 @@ serve(async (req) => {
       if (opts.combinedReps.length > 0) {
         const best = pickBestRecord(opts.combinedReps, opts.primaryConfig)
         const path = best ? pickRawCsvPath(best.metrics) : null
-        const trace = path ? await getRawTrace(path) : null
+        const valdTestId = best ? (best.metrics as any)?.vald_test_id ?? null : null
+        const trace = path ? await getRawTrace(path) : (valdTestId ? await getValdRawTrace(valdTestId) : null)
         if (trace && trace.samples.length > 1) {
           const ds = downsampleSamples(trace.samples, 160)
           if (trace.hasLeftRight) {
@@ -1492,8 +1531,10 @@ serve(async (req) => {
         const bestRight = pickBestRecord(opts.rightReps, opts.primaryConfig)
         const leftPath = bestLeft ? pickRawCsvPath(bestLeft.metrics) : null
         const rightPath = bestRight ? pickRawCsvPath(bestRight.metrics) : null
-        const leftTrace = leftPath ? await getRawTrace(leftPath) : null
-        const rightTrace = rightPath ? await getRawTrace(rightPath) : null
+        const leftValdTestId = bestLeft ? (bestLeft.metrics as any)?.vald_test_id ?? null : null
+        const rightValdTestId = bestRight ? (bestRight.metrics as any)?.vald_test_id ?? null : null
+        const leftTrace = leftPath ? await getRawTrace(leftPath) : (leftValdTestId ? await getValdRawTrace(leftValdTestId) : null)
+        const rightTrace = rightPath ? await getRawTrace(rightPath) : (rightValdTestId ? await getValdRawTrace(rightValdTestId) : null)
         if (leftTrace && leftTrace.samples.length > 1) leftVals = smoothValues(downsampleSamples(leftTrace.samples, 160).map(s => s.total ?? 0))
         if (rightTrace && rightTrace.samples.length > 1) rightVals = smoothValues(downsampleSamples(rightTrace.samples, 160).map(s => s.total ?? 0))
         if (leftVals || rightVals) mode = 'lr-separate'
