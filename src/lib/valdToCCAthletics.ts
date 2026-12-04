@@ -597,6 +597,7 @@ function convert(
     category === 'pogo'      ? toPogoMetrics(test, flavour) :
     category === 'isometric' ? toIsometricMetrics(test) :
                                toJumpMetrics(test, flavour);
+  (metrics as any).vald_test_id = test.id;
   return {
     athlete_id:        athlete.id,
     athlete_name:      athlete.name,
@@ -716,6 +717,7 @@ export function valdDetailToLimbPair(
         avg_flight_time: ft != null ? ft : undefined,
         avg_power: pp ?? undefined,
         landing_rfd: landingRfd ?? undefined,
+        vald_test_id: detail.id,
       };
     }
     return {
@@ -725,6 +727,7 @@ export function valdDetailToLimbPair(
       flight_time: ft ?? undefined,
       peak_power: pp ?? undefined,
       rfd_50ms: rfd50 ?? undefined,
+      vald_test_id: detail.id,
     };
   };
 
