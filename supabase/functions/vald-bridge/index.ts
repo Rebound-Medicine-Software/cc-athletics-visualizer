@@ -917,6 +917,72 @@ async function handleTrials(tenantId: string, testId: string) {
   return { testId, trialCount: trials.length, trials };
 }
 
+// ── RAW RECORDING (force trace) ─────────────────────────────────────────────
+// VALD granted ForceDecks /recording endpoint access (Dec 2026) -- raw force
+// trace curves, mirroring the CC Athletics raw-CSV approach used for Pedley
+// phase analysis (see docs/cc-athletics-metric-map.md). VALD returns the
+// sample data inline as JSON (recordingDataHeader + recordingData rows)
+// rather than a CSV download URL.
+
+interface ValdRecording {
+  id?: string;
+  recordingInfo?: string;
+  recordingType?: string;
+  recordingOutput?: string;
+  samplingFrequency?: number;
+  duration?: number;
+  recordingDataHeader?: string[];
+  recordingData?: number[][];
+}
+
+/**
+ * Normalises VALD column-header + row-array recording into a generic
+ * per-sample shape so phase-analysis / chart code does not need to know
+ * VALD exact header strings (these vary by recordingOutput/test type --
+ * e.g. ForceZ, CentreOfPressureX, CentreOfPressureY, ForceComponents).
+ */
+function normaliseRecording(rec: ValdRecording) {
+  const header = rec.recordingDataHeader ?? [];
+  const rows = rec.recordingData ?? [];
+
+  const findIdx = (pattern: RegExp) => header.findIndex((h) => pattern.test(h));
+  const timeIdx = findIdx(/time/i);
+  const zLeftIdx = findIdx(/^z\s*left$/i);
+  const zRightIdx = findIdx(/^z\s*right$/i);
+  const zIdx = findIdx(/^z$/i); // single-plate / combined bilateral recordings
+
+  const samples = rows.map((row) => {
+    const time = timeIdx >= 0 ? row[timeIdx] : null;
+    const forceLeft = zLeftIdx >= 0 ? row[zLeftIdx] : null;
+    const forceRight = zRightIdx >= 0 ? row[zRightIdx] : null;
+    const forceSingle = zIdx >= 0 ? row[zIdx] : null;
+    const forceTotal =
+      forceLeft != null && forceRight != null ? forceLeft + forceRight : forceSingle;
+    return { time, forceLeft, forceRight, forceTotal };
+  });
+
+  return {
+    samplingFrequency: rec.samplingFrequency ?? null,
+    duration: rec.duration ?? null,
+    recordingType: rec.recordingType ?? null,
+    recordingOutput: rec.recordingOutput ?? null,
+    sampleCount: samples.length,
+    samples,
+  };
+}
+
+async function handleRecording(tenantId: string, testId: string) {
+  const { status, body } = await get(
+    `${forcedecksBase()}/v2019q3/teams/${tenantId}/tests/${testId}/recording?includeSampleData=true`,
+  );
+  if (status === 204 || body == null) return { hasTrace: false, samples: [] };
+
+  const rec = body as ValdRecording;
+  if (!rec.recordingData?.length) return { hasTrace: false, samples: [] };
+
+  return { hasTrace: true, ...normaliseRecording(rec) };
+}
+
 // ── REQUEST AUTHORIZATION ────────────────────────────────────────────────────
 // This endpoint returns every athlete/test in the whole VALD tenant and has no
 // scoping of its own. Supabase's default verify_jwt setting only requires *a*
@@ -976,6 +1042,10 @@ serve(async (req: Request) => {
       const testId = url.searchParams.get("testId") ?? "";
       if (!testId) throw new Error("testId is required");
       payload = await handleDetail(tenantId, testId);
+    } else if (action === "recording") {
+      const testId = url.searchParams.get("testId") ?? "";
+      if (!testId) throw new Error("testId is required");
+      payload = await handleRecording(tenantId, testId);
     } else if (action === "details") {
       // Batched detail — one request (and one auth token) for many tests,
       // which avoids hammering the VALD auth quota from the browser.
@@ -1002,7 +1072,7 @@ serve(async (req: Request) => {
       if (!testId) throw new Error("testId is required");
       payload = await handleTrials(tenantId, testId);
     } else {
-      throw new Error(`Unknown action "${action}". Valid: athletes | tests | detail | details | trials`);
+      throw new Error(`Unknown action "${action}". Valid: athletes | tests | detail | details | recording | trials`);
     }
 
     return new Response(JSON.stringify(payload), {
